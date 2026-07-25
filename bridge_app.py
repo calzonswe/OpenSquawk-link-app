@@ -8,6 +8,7 @@ Run:  python bridge_app.py
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import plistlib
@@ -27,6 +28,78 @@ import webview
 import actions
 
 
+# ---------------------------------------------------------------------------
+# Configurable server address  (CLI  >  env  >  .env file  >  localhost:3000)
+# ---------------------------------------------------------------------------
+
+def _load_dotenv(path: Path) -> dict[str, str]:
+    """Minimal .env parser — returns key/value pairs without touching os.environ."""
+    env: dict[str, str] = {}
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip()
+            # strip surrounding quotes
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                value = value[1:-1]
+            env[key] = value
+    except FileNotFoundError:
+        pass
+    return env
+
+
+def _parse_server_address() -> str:
+    """Resolve the backend server URL from CLI args, env vars, .env file, or default.
+
+    Priority: --server-ip CLI arg > OPENSQUAWK_BASE_URL env var > .env file > default.
+    Returns a fully-qualified base URL (e.g. ``http://192.168.1.42:3000``).
+    """
+    default = "http://localhost:3000"
+
+    # Try .env file next to this script (or the packaged bundle).
+    dotenv_path = _resource_dir() / ".env"
+    dotenv = _load_dotenv(dotenv_path)
+
+    # 1. CLI argument  (--server-ip http://192.168.1.50:3000)
+    cli_url: str | None = None
+    try:
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--server-ip", dest="server_ip", default=None,
+                            help="Local backend server URL (e.g. http://192.168.1.50:3000)")
+        known, _ = parser.parse_known_args()
+        cli_url = known.server_ip
+    except SystemExit:
+        pass
+
+    # 2. Environment variable
+    env_url = os.environ.get("OPENSQUAWK_BASE_URL")
+
+    # 3. .env file
+    dotenv_url = dotenv.get("OPENSQUAWK_BASE_URL") or dotenv.get("SERVER_URL")
+
+    url = cli_url or env_url or dotenv_url or default
+
+    # Normalise: strip trailing slash, ensure scheme
+    url = url.rstrip("/")
+    if not url.startswith(("http://", "https://")):
+        url = f"http://{url}"
+
+    return url
+
+
+def _resolve_server_url() -> str:
+    """One-shot resolve called at module load.  Logs the chosen address."""
+    url = _parse_server_address()
+    print(f"[config] Backend server: {url}")
+    return url
+
+
 def _resource_dir() -> Path:
     """Base dir for bundled assets — handles PyInstaller's `sys._MEIPASS`."""
     base = getattr(sys, "_MEIPASS", None)
@@ -34,7 +107,7 @@ def _resource_dir() -> Path:
         return Path(base)
     return Path(__file__).resolve().parent
 
-BASE_URL = os.environ.get("OPENSQUAWK_BASE_URL", "https://opensquawk.de")
+BASE_URL = _resolve_server_url()
 CONNECT_URL = f"{BASE_URL}/bridge/connect"
 API_URL = f"{BASE_URL}/api/bridge"
 PM_URL = f"{BASE_URL}/pm"  # the push-to-talk / recording app
@@ -50,6 +123,8 @@ STREAM_INTERVAL = 1.0   # seconds, POST /data while sim active
 STREAM_STALE_SECONDS = 3.0
 AUTODETECT_INTERVAL = 3.0  # seconds between idle sim auto-detect passes
 REQUEST_TIMEOUT = 8
+RECONNECT_DELAY = 5.0       # seconds between retries when backend is unreachable
+MAX_CONNECT_LOG_INTERVAL = 30.0  # throttle "still trying…" logs to once per 30s
 
 # After an event trigger fires, no other event trigger may run until the chain
 # finishes plus this cooldown. Manual "Run now" is exempt.
@@ -184,9 +259,11 @@ class BridgeApi:
         # connection / account state
         self.connected = False
         self.user: dict | None = None
-        # poll /me on startup to auto-detect an existing link; logout disables it
-        # until the user logs in again (we cannot server-side unlink, see logout()).
+        # Poll /me to detect server reachability and optional account link.
+        # In local-backend mode this doubles as a connectivity health check.
         self.polling = True
+        self._backend_reachable = False
+        self._last_connect_log: float = 0.0
 
         # active telemetry source (None = idle). Selected via the dropdown.
         self.source = None
@@ -410,6 +487,13 @@ class BridgeApi:
     # ---- background loops --------------------------------------------------
 
     def _poll_loop(self) -> None:
+        """Poll the local backend for reachability and optional account link.
+
+        Connects directly to the configured server (no external auth).
+        Retries gracefully if the server isn't up yet, with throttled log output.
+        """
+        host = BASE_URL.replace("http://", "").replace("https://", "")
+        first_attempt = True
         while not self._stop.is_set():
             if not self.polling:
                 self._stop.wait(POLL_INTERVAL)
@@ -420,16 +504,39 @@ class BridgeApi:
                 )
                 if resp.ok:
                     body = resp.json()
+                    was_unreachable = not self._backend_reachable
                     with self._lock:
+                        self._backend_reachable = True
                         self.connected = bool(body.get("connected"))
                         self.user = body.get("user")
                         self.error = None
+                    if was_unreachable or first_attempt:
+                        print(f"[connect] Backend reachable at {host}")
+                    first_attempt = False
                 else:
                     with self._lock:
+                        self._backend_reachable = True  # server responded, just not 200
                         self.connected = False
+                    if first_attempt:
+                        print(f"[connect] Backend at {host} returned HTTP {resp.status_code}")
+                        first_attempt = False
             except requests.RequestException as exc:
+                now = _now()
                 with self._lock:
-                    self.error = f"Network error: {exc.__class__.__name__}"
+                    was_reachable = self._backend_reachable
+                    self._backend_reachable = False
+                    self.connected = False
+                    self.user = None
+                if first_attempt:
+                    print(f"[connect] Connecting to local backend at {host}...")
+                    print(f"[connect] Waiting for backend at {host} (retrying every {RECONNECT_DELAY:.0f}s)")
+                    first_attempt = False
+                    self._last_connect_log = now
+                elif was_reachable or (now - self._last_connect_log >= MAX_CONNECT_LOG_INTERVAL):
+                    print(f"[connect] Backend at {host} unreachable ({exc.__class__.__name__}), retrying...")
+                    self._last_connect_log = now
+                self._stop.wait(RECONNECT_DELAY)
+                continue
             self._stop.wait(POLL_INTERVAL)
 
     def _stream_loop(self) -> None:
@@ -487,14 +594,17 @@ class BridgeApi:
 
     def _report_status(self, *, sim_connected: bool, flight_active: bool) -> None:
         try:
-            requests.post(
+            resp = requests.post(
                 f"{API_URL}/status",
                 headers=self._headers,
                 json={"simConnected": sim_connected, "flightActive": flight_active},
                 timeout=REQUEST_TIMEOUT,
             )
+            if not resp.ok:
+                with self._lock:
+                    self.error = f"Status report rejected ({resp.status_code})"
         except requests.RequestException:
-            pass
+            pass  # backend may be temporarily unreachable — poll_loop handles it
 
     def _tick_stream(self) -> None:
         src = self.source
@@ -536,7 +646,7 @@ class BridgeApi:
                     self.error = None
             else:
                 with self._lock:
-                    self.error = f"Server rejected telemetry ({resp.status_code})"
+                    self.error = f"Telemetry rejected by backend ({resp.status_code})"
         except requests.RequestException as exc:
             with self._lock:
                 self.error = f"Telemetry send failed: {exc.__class__.__name__}"
@@ -852,26 +962,35 @@ class BridgeApi:
 
     def _post_ptt(self, state: str) -> None:
         try:
-            requests.post(
+            resp = requests.post(
                 f"{API_URL}/ptt",
                 headers=self._headers,
                 json={"state": state},
                 timeout=REQUEST_TIMEOUT,
             )
+            if not resp.ok:
+                print(f"[ptt] backend returned HTTP {resp.status_code}")
         except requests.RequestException as exc:
             print(f"[ptt] send failed ({exc.__class__.__name__})")
 
     # ---- exposed API (called from JS) -------------------------------------
 
     def login(self) -> dict:
-        """Open the browser to link this token, then keep polling /me."""
-        url = f"{CONNECT_URL}?token={self.token}"
+        """Attempt to connect to the local backend.
+
+        In local-backend mode this probes the server and enables polling.
+        If the server exposes a web UI, it is also opened in the browser.
+        """
         self.polling = True
-        webbrowser.open(url, new=2)
-        return {"ok": True, "url": url}
+        # Try to open the backend's web UI in the browser (best-effort).
+        try:
+            webbrowser.open(BASE_URL, new=2)
+        except Exception:
+            pass
+        return {"ok": True, "url": BASE_URL}
 
     def open_signup(self) -> dict:
-        """Open opensquawk.de in the browser so the user can create an account."""
+        """Open the local backend in the browser."""
         webbrowser.open(BASE_URL, new=2)
         return {"ok": True, "url": BASE_URL}
 
@@ -932,10 +1051,10 @@ class BridgeApi:
         self._cooldown_until = 0.0
 
     def logout(self) -> dict:
-        """Local logout: stop streaming, forget connection, issue a new code.
+        """Local logout: stop streaming and disconnect from backend.
 
-        We cannot server-side unlink (that needs a browser session), so rotating
-        the pairing code ensures the previous link can no longer be reused.
+        Resets connection state and stops telemetry. The backend URL remains
+        configured for reconnection.
         """
         self.polling = False
         with self._lock:
@@ -943,6 +1062,7 @@ class BridgeApi:
             self.source = None
             self.source_id = "none"
             self.connected = False
+            self._backend_reachable = False
             self.user = None
             self.last_data_ok_at = None
             self.last_telemetry = None
@@ -953,7 +1073,7 @@ class BridgeApi:
                 src.close()
             except Exception:
                 pass
-        self._rotate_token()
+        print("[connect] Disconnected from backend")
         return {"ok": True, "token": self.token}
 
     def _sources_for_ui(self) -> list[dict]:
@@ -1428,6 +1548,8 @@ class BridgeApi:
                 "flight_active": self.flight_active,
                 "error": self.error,
                 "base_url": BASE_URL,
+                "backend_reachable": self._backend_reachable,
+                "server_url": BASE_URL,
                 "ptt_key_label": self._trigger_label(self.trigger),
                 "ptt_set": self.trigger is not None,
                 "ptt_capturing": (self._capturing["kind"] if (self._capturing and self._capturing["target"] == "ptt") else None),

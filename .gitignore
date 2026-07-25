@@ -7,3 +7,6 @@ dist/
 *.spec
 
 .DS_Store
+
+# Local environment config (use .env.example as template)
+.env
