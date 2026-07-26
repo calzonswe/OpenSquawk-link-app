@@ -1,7 +1,7 @@
 """MSFS telemetry source via Python-SimConnect (standard SimVars).
 
 Windows-only at runtime (loads SimConnect.dll). The SimConnect import is lazy so
-this module imports fine on macOS for unit tests; only `read_raw()` and
+this module imports fine on Linux for unit tests; only `read_raw()` and
 `MsfsSource.open()` touch the live SDK. Pure helpers (classify_aircraft,
 map_simvars, PhaseEstimator) are fully unit-tested without a simulator.
 """

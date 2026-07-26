@@ -40,25 +40,28 @@
       <p class="eyebrow">OPENSQUAWK BRIDGE</p>
       <h1 class="login-title">Connect to backend</h1>
       <p class="login-sub">
-        The Bridge connects directly to your local backend server.
-        Click below to check the connection.
+        Enter the IP address (and port) of your local backend server.
       </p>
+
+      <div class="server-form">
+        <div class="server-row">
+          <input type="text" id="server-host" class="server-input server-host"
+                 placeholder="192.168.1.100" autocomplete="off" spellcheck="false" />
+          <span class="server-colon">:</span>
+          <input type="number" id="server-port" class="server-input server-port"
+                 placeholder="3000" min="1" max="65535" />
+        </div>
+        <button id="server-connect-btn" class="btn btn-primary">Connect</button>
+      </div>
+
+      <div id="server-status" class="server-status hidden">
+        <span class="spinner" id="server-spinner"></span>
+        <span id="server-status-text"></span>
+      </div>
 
       <div class="code-panel">
         <span class="code-label">PAIRING CODE</span>
         <div class="code-digits" id="code-digits">······</div>
-      </div>
-
-      <button id="login-btn" class="btn btn-primary">Connect to backend</button>
-
-      <p class="signup-line hidden">
-        Don't have an account?
-        <a href="#" id="signup-link">Create one</a>
-      </p>
-
-      <div id="login-waiting" class="waiting hidden">
-        <span class="spinner"></span>
-        <span>Connecting to backend…</span>
       </div>
     </section>
 
@@ -122,11 +125,6 @@
         <div id="ptt-capturing" class="ptt-hint hidden">
           <span class="spinner"></span>
           <span id="ptt-capturing-text">Press any key to bind it… (Esc to cancel)</span>
-        </div>
-
-        <div id="ptt-perm" class="ptt-hint ptt-warn hidden">
-          <span>macOS needs Input Monitoring permission for a global hotkey.</span>
-          <button id="ptt-perm-btn" class="btn btn-small">Open settings</button>
         </div>
         </div>
       </article>

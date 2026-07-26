@@ -9,7 +9,7 @@ const PHASES = [
 let apiReady = false;
 let qrRendered = false;
 let teleOpen = false;        // live telemetry collapsed by default
-let loginClicked = false;    // show the waiting indicator after the user starts login
+let serverFormBusy = false;   // true while set_server_url + login are in flight
 let pttCapturing = false;    // mirrors backend capture state for the Set/Cancel toggle
 
 function api() {
@@ -30,6 +30,44 @@ function renderLocalSpeech(localSpeech) {
   else if (localSpeech.installing) localSpeechStatus.textContent = "Wird eingerichtet… (einmaliger Download)";
   else if (localSpeech.ready) localSpeechStatus.textContent = "Aktiv · Port " + localSpeech.port + " · " + localSpeech.model;
   else localSpeechStatus.textContent = "Starte…";
+}
+
+// ---- server connection form -------------------------------------------------
+
+async function connectToServer() {
+  if (serverFormBusy) return;
+  const host = $("server-host").value.trim();
+  const port = parseInt($("server-port").value, 10) || 3000;
+  if (!host) { $("server-host").focus(); return; }
+
+  serverFormBusy = true;
+  const statusEl = $("server-status");
+  const spinnerEl = $("server-spinner");
+  const textEl = $("server-status-text");
+  statusEl.classList.remove("hidden");
+  spinnerEl.classList.remove("hidden");
+  textEl.textContent = "Connecting to " + host + ":" + port + "...";
+  statusEl.className = "server-status server-connecting";
+
+  try {
+    const result = await api().set_server_url(host, port);
+    if (result.ok) {
+      textEl.textContent = "Connected to " + host + ":" + port;
+      spinnerEl.classList.add("hidden");
+      statusEl.className = "server-status server-ok";
+      api().login();
+    } else {
+      textEl.textContent = result.error || "Failed to connect";
+      spinnerEl.classList.add("hidden");
+      statusEl.className = "server-status server-error";
+      serverFormBusy = false;
+    }
+  } catch (e) {
+    textEl.textContent = "Failed to reach server";
+    spinnerEl.classList.add("hidden");
+    statusEl.className = "server-status server-error";
+    serverFormBusy = false;
+  }
 }
 
 // ---- inline icon set (Lucide-style strokes) --------------------------------
@@ -319,10 +357,6 @@ function renderPtt(state) {
       ? "Press a joystick button to bind it…"
       : "Press a key or hold a combo, then release… (Esc to cancel)",
   );
-
-  // We can't detect whether Input Monitoring was granted, so on macOS we show
-  // the hint once a trigger is bound — that's exactly when a missing grant bites.
-  $("ptt-perm").classList.toggle("hidden", !(state.ptt_is_mac && state.ptt_set));
 }
 
 // Mirror the backend's _pretty_key: turn an identity string ("char:m",
@@ -523,7 +557,26 @@ function render(state) {
     connPill.className = "pill pill-muted";
     $("user-chip").classList.add("hidden");
     showView(false);
-    $("login-waiting").classList.toggle("hidden", !loginClicked);
+    // Populate the server form from persisted state (only when fields are empty or unfocused)
+    const hostEl = $("server-host");
+    const portEl = $("server-port");
+    if (state.server_host && document.activeElement !== hostEl && !hostEl.value) {
+      hostEl.value = state.server_host;
+    }
+    if (state.server_port && document.activeElement !== portEl && !portEl.value) {
+      portEl.value = state.server_port;
+    }
+    // Show feedback while the server form is busy and backend not yet reachable
+    if (serverFormBusy && !state.backend_reachable) {
+      $("server-status").classList.remove("hidden");
+      $("server-spinner").classList.remove("hidden");
+      $("server-status-text").textContent = "Waiting for backend at " + (hostEl.value || "localhost") + ":" + (portEl.value || "3000") + "...";
+      $("server-status").className = "server-status server-connecting";
+    } else if (serverFormBusy && state.backend_reachable && !state.connected) {
+      $("server-status-text").textContent = "Backend reached — waiting for account link...";
+    } else if (serverFormBusy && state.connected) {
+      serverFormBusy = false;
+    }
   }
 
   // error banner
@@ -553,13 +606,12 @@ function toggleTelemetry() {
 }
 
 function wireEvents() {
-  $("login-btn").addEventListener("click", () => {
-    loginClicked = true;
-    $("login-waiting").classList.remove("hidden");
-    api().login();
-  });
+  // Server connection form
+  $("server-connect-btn").addEventListener("click", connectToServer);
+  $("server-host").addEventListener("keydown", (e) => { if (e.key === "Enter") connectToServer(); });
+  $("server-port").addEventListener("keydown", (e) => { if (e.key === "Enter") connectToServer(); });
   $("logout-btn").addEventListener("click", () => {
-    loginClicked = false;
+    serverFormBusy = false;
     qrRendered = false;   // token rotates on logout → redraw QR on next link
     teleOpen = false;
     $("tele-body").classList.add("hidden");
@@ -568,9 +620,11 @@ function wireEvents() {
     $("act-body").classList.add("hidden");
     $("act-head").setAttribute("aria-expanded", "false");
     simsSig = "";   // force the source dropdown to re-render after token rotation
+    // Reset server status display for re-entry
+    $("server-status").classList.add("hidden");
+    $("server-spinner").classList.add("hidden");
     api().logout();
   });
-  $("signup-link").addEventListener("click", (e) => { e.preventDefault(); api().open_signup(); });
   $("open-pm-btn").addEventListener("click", () => api().open_pm());
   localSpeechToggle.addEventListener("change", () => api().set_local_speech(localSpeechToggle.checked));
   $("autostart-toggle").addEventListener("change", (e) => api().set_autostart(e.target.checked));
@@ -583,7 +637,6 @@ function wireEvents() {
     else api().ptt_capture_joy();
   });
   $("ptt-clear-btn").addEventListener("click", () => api().ptt_clear());
-  $("ptt-perm-btn").addEventListener("click", () => api().open_input_monitoring());
 
   // custom simulator dropdown
   $("sim-btn").addEventListener("click", (e) => { e.stopPropagation(); setSimMenu(!simMenuOpen); });

@@ -5,12 +5,11 @@
 
 Output (in ./dist):
   Windows -> "OpenSquawk Bridge.exe"   single double-clickable file
-  macOS   -> "OpenSquawk Bridge.app"   double-click (or drag to Applications)
   Linux   -> "OpenSquawk Bridge/"      run the binary inside
 
 PyInstaller can only build for the OS it runs on, so run this once on each
 platform you want to ship. Everything else (installing tools, converting the
-icon to .ico/.icns, bundling the web/ assets) is automatic.
+icon to .ico, bundling the web/ assets) is automatic.
 """
 
 from __future__ import annotations
@@ -27,7 +26,6 @@ ICON_PNG = WEB / "assets" / "icon.png"
 BUILD = ROOT / "build"
 DIST = ROOT / "dist"
 APP_NAME = "OpenSquawk Bridge"
-BUNDLE_ID = "de.opensquawk.bridge"
 
 
 def run(cmd: list, **kw) -> None:
@@ -42,22 +40,6 @@ def ensure_tools() -> None:
         "pyinstaller>=6.0", "pillow>=10.0",
         "-r", str(ROOT / "requirements.txt"),
     ])
-
-
-def make_icns() -> Path:
-    """Build a macOS .icns from the PNG using the native iconutil/sips tools."""
-    iconset = BUILD / "icon.iconset"
-    if iconset.exists():
-        shutil.rmtree(iconset)
-    iconset.mkdir(parents=True, exist_ok=True)
-    for size in (16, 32, 64, 128, 256, 512):
-        run(["sips", "-z", str(size), str(size), str(ICON_PNG),
-             "--out", str(iconset / f"icon_{size}x{size}.png")])
-        run(["sips", "-z", str(size * 2), str(size * 2), str(ICON_PNG),
-             "--out", str(iconset / f"icon_{size}x{size}@2x.png")])
-    icns = BUILD / "icon.icns"
-    run(["iconutil", "-c", "icns", str(iconset), "-o", str(icns)])
-    return icns
 
 
 def make_ico() -> Path:
@@ -95,26 +77,21 @@ def main() -> int:
         # SimConnect bundles its own SimConnect.dll and loads it at runtime via
         # LoadLibrary (not an import), so PyInstaller won't see it. --collect-all
         # pulls the package's DLL/data in; without it the packaged build can't
-        # connect to MSFS. (Harmless on macOS/Linux — the DLL just never loads.)
+        # connect to MSFS. (Harmless on Linux — the DLL just never loads.)
         "--collect-all", "SimConnect",
     ]
 
     if system == "Windows":
         cmd += ["--onefile", "--icon", str(make_ico())]
-    elif system == "Darwin":
-        cmd += ["--icon", str(make_icns()), "--osx-bundle-identifier", BUNDLE_ID]
     else:  # Linux
         cmd += ["--icon", str(ICON_PNG)]
 
     cmd.append(str(ROOT / "bridge_app.py"))
     run(cmd)
 
-    print("\n\033[32m✓ Build complete.\033[0m Look in the 'dist' folder:")
+    print("\n\033[32mBuild complete.\033[0m Look in the 'dist' folder:")
     if system == "Windows":
         print(f"  dist\\{APP_NAME}.exe   — double-click to run")
-    elif system == "Darwin":
-        print(f"  dist/{APP_NAME}.app   — double-click to run")
-        print("  (unsigned: first launch may need right-click → Open, see README)")
     else:
         print(f"  dist/{APP_NAME}/       — run the binary inside")
     return 0

@@ -3,7 +3,7 @@
 
 Run by a per-OS launcher via `uv run --python 3.12 --no-project bootstrap.py`.
 Uses only the Python standard library so it works on a bare managed Python.
-Supports macOS, Linux and Windows.
+Supports Linux and Windows.
 
 Responsibilities, in order:
   1. Resolve the latest source ref from GitHub (Releases → fallback: main).
@@ -49,8 +49,6 @@ LAUNCHER_PATH = os.environ.get("OPENSQUAWK_LAUNCHER")
 
 
 def support_dir() -> Path:
-    if SYSTEM == "Darwin":
-        return Path.home() / "Library" / "Application Support" / APP_NAME
     if IS_WINDOWS:
         base = os.environ.get("LOCALAPPDATA") or str(
             Path.home() / "AppData" / "Local")
@@ -80,12 +78,7 @@ def log(msg: str) -> None:
 
 def notify(msg: str) -> None:
     try:
-        if SYSTEM == "Darwin":
-            subprocess.run(
-                ["/usr/bin/osascript", "-e",
-                 f'display notification "{msg}" with title "{APP_NAME}"'],
-                check=False, capture_output=True)
-        elif SYSTEM == "Linux" and shutil.which("notify-send"):
+        if SYSTEM == "Linux" and shutil.which("notify-send"):
             subprocess.run(["notify-send", APP_NAME, msg],
                            check=False, capture_output=True)
         # Windows: no toast (keep it dependency-free); the log covers diagnostics.

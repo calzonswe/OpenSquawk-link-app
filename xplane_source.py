@@ -25,9 +25,8 @@ from msfs_source import PhaseEstimator
 from sim_detect import process_running
 from simulator import FlightState
 
-# Command-line fragments identifying an X-Plane process on any OS
-# (X-Plane.exe on Windows, the "X-Plane" app binary on macOS,
-# X-Plane-x86_64 on Linux — all contain "x-plane").
+# Command-line fragments identifying an X-Plane process
+# (X-Plane.exe on Windows, X-Plane-x86_64 on Linux — all contain "x-plane").
 _XPLANE_PROCS = ("x-plane",)
 
 XPLANE_HOST = "127.0.0.1"

@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import plistlib
 import secrets
 import shlex
 import shutil
@@ -54,10 +53,26 @@ def _load_dotenv(path: Path) -> dict[str, str]:
     return env
 
 
+def _read_saved_server_url() -> str | None:
+    """Read a previously-saved server URL from the user config file."""
+    try:
+        cfg_path = CONFIG_DIR / "config.json"
+        if cfg_path.exists():
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                url = data.get("server_url")
+                if isinstance(url, str) and url.strip():
+                    return url.strip()
+    except Exception:
+        pass
+    return None
+
+
 def _parse_server_address() -> str:
     """Resolve the backend server URL from CLI args, env vars, .env file, or default.
 
-    Priority: --server-ip CLI arg > OPENSQUAWK_BASE_URL env var > .env file > default.
+    Priority: --server-ip CLI arg > OPENSQUAWK_BASE_URL env var > .env file >
+              saved config.json > default.
     Returns a fully-qualified base URL (e.g. ``http://192.168.1.42:3000``).
     """
     default = "http://localhost:3000"
@@ -83,7 +98,10 @@ def _parse_server_address() -> str:
     # 3. .env file
     dotenv_url = dotenv.get("OPENSQUAWK_BASE_URL") or dotenv.get("SERVER_URL")
 
-    url = cli_url or env_url or dotenv_url or default
+    # 4. Saved config (from the UI server-setup form)
+    saved_url = _read_saved_server_url()
+
+    url = cli_url or env_url or dotenv_url or saved_url or default
 
     # Normalise: strip trailing slash, ensure scheme
     url = url.rstrip("/")
@@ -197,6 +215,11 @@ class BridgeApi:
     """Exposed to the frontend as `window.pywebview.api`."""
 
     def __init__(self) -> None:
+        # Backend server address (mutable — updated via set_server_url).
+        self._base_url = BASE_URL
+        self._api_url = API_URL
+        self._pm_url = PM_URL
+
         self.token = self._load_or_create_token()
 
         # push-to-talk trigger (see the push-to-talk section). Migrate the old
@@ -253,7 +276,7 @@ class BridgeApi:
         self._combo_down: dict = {}           # per-combo hotkey edge detection
 
         # the PM/recording app link is per-token and stable, so build it once
-        self.pm_url = f"{PM_URL}?token={self.token}"
+        self.pm_url = f"{self._pm_url}?token={self.token}"
         self.pm_qr_svg = _make_qr_svg(self.pm_url)
 
         # connection / account state
@@ -323,7 +346,7 @@ class BridgeApi:
         """Issue a fresh pairing code and rebuild the per-token PM link + QR."""
         self.token = _generate_token()
         self._update_config(token=self.token)
-        self.pm_url = f"{PM_URL}?token={self.token}"
+        self.pm_url = f"{self._pm_url}?token={self.token}"
         self.pm_qr_svg = _make_qr_svg(self.pm_url)
 
     def _read_config(self) -> dict:
@@ -381,7 +404,7 @@ class BridgeApi:
             engines.load()
             server = local_speech.LocalSpeechServer(
                 engines=engines,
-                allow_origin=BASE_URL,
+                allow_origin=self._base_url,
                 model_name=self._local_speech["model"],
             )
             server.start()
@@ -400,7 +423,6 @@ class BridgeApi:
 
     def _autostart_paths(self) -> dict[str, Path]:
         return {
-            "mac": Path.home() / "Library" / "LaunchAgents" / f"{AUTOSTART_APP_ID}.plist",
             "linux": Path.home() / ".config" / "autostart" / "opensquawk-bridge.desktop",
         }
 
@@ -417,10 +439,7 @@ class BridgeApi:
                     return True
             except Exception:
                 return False
-        paths = self._autostart_paths()
-        if sys.platform == "darwin":
-            return paths["mac"].exists()
-        return paths["linux"].exists()
+        return self._autostart_paths()["linux"].exists()
 
     def _set_autostart(self, enabled: bool) -> None:
         cmd = _launch_command()
@@ -441,21 +460,7 @@ class BridgeApi:
                         pass
             return
 
-        paths = self._autostart_paths()
-        if sys.platform == "darwin":
-            plist = paths["mac"]
-            if enabled:
-                plist.parent.mkdir(parents=True, exist_ok=True)
-                plist.write_bytes(plistlib.dumps({
-                    "Label": AUTOSTART_APP_ID,
-                    "ProgramArguments": cmd,
-                    "RunAtLoad": True,
-                }))
-            else:
-                plist.unlink(missing_ok=True)
-            return
-
-        desktop = paths["linux"]
+        desktop = self._autostart_paths()["linux"]
         if enabled:
             desktop.parent.mkdir(parents=True, exist_ok=True)
             desktop.write_text(
@@ -492,15 +497,15 @@ class BridgeApi:
         Connects directly to the configured server (no external auth).
         Retries gracefully if the server isn't up yet, with throttled log output.
         """
-        host = BASE_URL.replace("http://", "").replace("https://", "")
         first_attempt = True
         while not self._stop.is_set():
             if not self.polling:
                 self._stop.wait(POLL_INTERVAL)
                 continue
+            host = self._base_url.replace("http://", "").replace("https://", "")
             try:
                 resp = requests.get(
-                    f"{API_URL}/me", headers=self._headers, timeout=REQUEST_TIMEOUT
+                    f"{self._api_url}/me", headers=self._headers, timeout=REQUEST_TIMEOUT
                 )
                 if resp.ok:
                     body = resp.json()
@@ -595,7 +600,7 @@ class BridgeApi:
     def _report_status(self, *, sim_connected: bool, flight_active: bool) -> None:
         try:
             resp = requests.post(
-                f"{API_URL}/status",
+                f"{self._api_url}/status",
                 headers=self._headers,
                 json={"simConnected": sim_connected, "flightActive": flight_active},
                 timeout=REQUEST_TIMEOUT,
@@ -635,7 +640,7 @@ class BridgeApi:
         # stream telemetry
         try:
             resp = requests.post(
-                f"{API_URL}/data",
+                f"{self._api_url}/data",
                 headers=self._headers,
                 json=sample.raw,
                 timeout=REQUEST_TIMEOUT,
@@ -963,7 +968,7 @@ class BridgeApi:
     def _post_ptt(self, state: str) -> None:
         try:
             resp = requests.post(
-                f"{API_URL}/ptt",
+                f"{self._api_url}/ptt",
                 headers=self._headers,
                 json={"state": state},
                 timeout=REQUEST_TIMEOUT,
@@ -984,15 +989,48 @@ class BridgeApi:
         self.polling = True
         # Try to open the backend's web UI in the browser (best-effort).
         try:
-            webbrowser.open(BASE_URL, new=2)
+            webbrowser.open(self._base_url, new=2)
         except Exception:
             pass
-        return {"ok": True, "url": BASE_URL}
+        return {"ok": True, "url": self._base_url}
 
     def open_signup(self) -> dict:
         """Open the local backend in the browser."""
-        webbrowser.open(BASE_URL, new=2)
-        return {"ok": True, "url": BASE_URL}
+        webbrowser.open(self._base_url, new=2)
+        return {"ok": True, "url": self._base_url}
+
+    def get_server_config(self) -> dict:
+        """Return the current server address split into host and port."""
+        from urllib.parse import urlparse
+        parsed = urlparse(self._base_url)
+        host = parsed.hostname or "localhost"
+        port = parsed.port or 3000
+        return {"host": host, "port": port, "url": self._base_url}
+
+    def set_server_url(self, host: str, port: int | str = 3000) -> dict:
+        """Validate, persist, and apply a new backend server address.
+
+        Updates all runtime URL state and saves to config.json so the choice
+        survives restarts.  Returns a status dict with ``ok`` and ``url``.
+        """
+        host = str(host or "").strip().strip("/")
+        if not host:
+            return {"ok": False, "error": "Please enter a server IP address or hostname."}
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            port = 3000
+        if not (1 <= port <= 65535):
+            return {"ok": False, "error": f"Port {port} is out of range (1-65535)."}
+        url = f"http://{host}:{port}".rstrip("/")
+        self._base_url = url
+        self._api_url = f"{url}/api/bridge"
+        self._pm_url = f"{url}/pm"
+        self.pm_url = f"{self._pm_url}?token={self.token}"
+        self.pm_qr_svg = _make_qr_svg(self.pm_url)
+        self._update_config(server_url=url)
+        print(f"[config] Backend server set to {url}")
+        return {"ok": True, "url": url}
 
     def open_pm(self) -> dict:
         """Open the OpenSquawk PM/recording app in the browser on this PC."""
@@ -1023,18 +1061,6 @@ class BridgeApi:
         self._pressed.clear()
         self._ptt_active = False
         self._update_config(ptt_trigger=None)
-        return {"ok": True}
-
-    def open_input_monitoring(self) -> dict:
-        """Open the macOS Input Monitoring settings pane (no-op elsewhere)."""
-        if sys.platform == "darwin":
-            try:
-                subprocess.Popen([
-                    "open",
-                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
-                ])
-            except Exception as exc:  # pragma: no cover - best effort
-                print(f"[ptt] could not open settings ({exc})")
         return {"ok": True}
 
     def _reset_actions_runtime(self) -> None:
@@ -1183,9 +1209,8 @@ class BridgeApi:
     def _init_actions_backend(self):
         """Create the pynput backend on the main thread.
 
-        On macOS pynput uses pyobjc (Quartz/AppKit) which must be accessed from
-        the main thread during initialisation. Creating it lazily in the runner
-        daemon thread causes a native crash that bypasses Python's except handler.
+        Creating it lazily in the runner daemon thread can cause native crashes
+        on some platforms, so we do it eagerly during __init__.
         """
         try:
             return actions.PynputBackend()
@@ -1531,6 +1556,8 @@ class BridgeApi:
 
     def get_state(self) -> dict:
         """Single snapshot the frontend polls a few times per second."""
+        from urllib.parse import urlparse
+        parsed = urlparse(self._base_url)
         with self._lock:
             return {
                 "token": self.token,
@@ -1547,16 +1574,17 @@ class BridgeApi:
                 "flight_progress": self.flight_progress,
                 "flight_active": self.flight_active,
                 "error": self.error,
-                "base_url": BASE_URL,
+                "base_url": self._base_url,
                 "backend_reachable": self._backend_reachable,
-                "server_url": BASE_URL,
+                "server_url": self._base_url,
+                "server_host": parsed.hostname or "localhost",
+                "server_port": parsed.port or 3000,
                 "ptt_key_label": self._trigger_label(self.trigger),
                 "ptt_set": self.trigger is not None,
                 "ptt_capturing": (self._capturing["kind"] if (self._capturing and self._capturing["target"] == "ptt") else None),
                 "ptt_active": self._ptt_active,
                 "ptt_supported": self.ptt_supported,
                 "ptt_joy_supported": self.ptt_joy_supported,
-                "ptt_is_mac": sys.platform == "darwin",
                 "actions_chains": self._chains_for_ui(),
                 "actions_active_id": self.actions_active_id,
                 "actions_running": self._actions_running,
@@ -1632,58 +1660,33 @@ def _webview2_installed() -> bool:
     return False
 
 
-def _apply_macos_app_name() -> None:
-    """Show our name in the macOS menu bar / dock instead of 'Python'.
-
-    When running from source the process is `python`, so macOS labels the app
-    menu and dock as 'Python'. Overriding CFBundleName on the main bundle fixes
-    it. The packaged .app already carries the right name via its Info.plist.
-    """
-    if sys.platform != "darwin":
-        return
-    try:
-        from Foundation import NSBundle  # provided by pyobjc
-
-        bundle = NSBundle.mainBundle()
-        info = bundle.localizedInfoDictionary() or bundle.infoDictionary()
-        if info is not None:
-            info["CFBundleName"] = APP_NAME
-    except Exception as exc:  # pragma: no cover - platform/optional dependent
-        print(f"[name] could not set macOS app name: {exc}")
-
-
 def _apply_runtime_icon(*_args) -> None:
     """Set the app icon shown by the OS.
 
     Packaged builds get their icon from PyInstaller's --icon, but when running
     from source the process icon is Python's. This sets it at runtime so the
-    dock/taskbar shows our icon either way. Best effort — never fatal.
+    taskbar shows our icon either way. Best effort — never fatal.
     """
     if not ICON_PNG.exists():
         return
+    if not sys.platform.startswith("win"):
+        return
     try:
-        if sys.platform == "darwin":
-            from AppKit import NSApplication, NSImage  # provided by pyobjc
+        import ctypes
 
-            image = NSImage.alloc().initByReferencingFile_(str(ICON_PNG))
-            if image is not None:
-                NSApplication.sharedApplication().setApplicationIconImage_(image)
-        elif sys.platform.startswith("win"):
-            import ctypes
-
-            # Group all our windows under one taskbar icon identity.
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                "de.opensquawk.bridge"
-            )
-            user32 = ctypes.windll.user32
-            hicon = user32.LoadImageW(
-                None, str(ICON_PNG), 1, 0, 0, 0x00000010 | 0x00000040
-            )  # IMAGE_ICON | LR_LOADFROMFILE | LR_DEFAULTSIZE
-            if hicon:
-                hwnd = user32.GetActiveWindow()
-                if hwnd:
-                    user32.SendMessageW(hwnd, 0x0080, 0, hicon)  # WM_SETICON ICON_SMALL
-                    user32.SendMessageW(hwnd, 0x0080, 1, hicon)  # WM_SETICON ICON_BIG
+        # Group all our windows under one taskbar icon identity.
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "de.opensquawk.bridge"
+        )
+        user32 = ctypes.windll.user32
+        hicon = user32.LoadImageW(
+            None, str(ICON_PNG), 1, 0, 0, 0x00000010 | 0x00000040
+        )  # IMAGE_ICON | LR_LOADFROMFILE | LR_DEFAULTSIZE
+        if hicon:
+            hwnd = user32.GetActiveWindow()
+            if hwnd:
+                user32.SendMessageW(hwnd, 0x0080, 0, hicon)  # WM_SETICON ICON_SMALL
+                user32.SendMessageW(hwnd, 0x0080, 1, hicon)  # WM_SETICON ICON_BIG
     except Exception as exc:  # pragma: no cover - platform/optional dependent
         print(f"[icon] could not set runtime app icon: {exc}")
 
@@ -1743,7 +1746,6 @@ def _preflight() -> tuple[list[str], bool]:
 
 def _run() -> None:
     """Build the window and run the UI loop. Raises on any startup failure."""
-    _apply_macos_app_name()  # set the app/menu name before the UI builds its menu
 
     # Verify prerequisites up front and report *what* is missing and *how* to fix
     # it, instead of letting the window backend crash with no explanation.

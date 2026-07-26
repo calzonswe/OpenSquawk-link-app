@@ -228,6 +228,47 @@ html, body {
 }
 .signup-line a:hover { text-decoration: underline; }
 
+/* ===== server setup form ===== */
+.server-form {
+  width: 100%;
+  max-width: 360px;
+  margin-bottom: 22px;
+}
+.server-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 14px;
+}
+.server-input {
+  background: rgba(8, 19, 32, 0.8);
+  color: var(--text);
+  border: 1px solid var(--panel-line);
+  border-radius: 11px;
+  padding: 12px 14px;
+  font-size: 15px;
+  font-weight: 600;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  outline: none;
+  transition: border-color 0.15s;
+}
+.server-input:focus { border-color: var(--cyan); }
+.server-input::placeholder { color: var(--muted-2); font-weight: 500; }
+.server-host { flex: 2; min-width: 0; }
+.server-colon { color: var(--muted); font-size: 18px; font-weight: 700; padding: 0 2px; }
+.server-port { flex: 1; min-width: 0; }
+.server-status {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 18px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.server-connecting { color: var(--muted); }
+.server-ok { color: var(--green); }
+.server-error { color: var(--danger); }
+
 .waiting {
   display: flex;
   align-items: center;

@@ -1,7 +1,7 @@
 """Cheap, cached detection of running simulator processes.
 
 Used by the setup dialog and the auto-select loop to tell whether a sim is
-running. Scanning shells out (`tasklist` on Windows, `pgrep` elsewhere), so the
+running. Scanning shells out (`tasklist` on Windows, `pgrep` on Linux), so the
 result is cached briefly — the UI polls detection at a few hertz and we don't
 want a subprocess per poll.
 
@@ -42,7 +42,7 @@ def _scan(patterns: tuple[str, ...] | list[str]) -> bool:
                 ["tasklist"], capture_output=True, text=True, timeout=4,
             ).stdout.lower()
             return any(p.lower() in out for p in patterns)
-        # macOS / Linux: pgrep -f matches against the full command line, -i is
+        # Linux: pgrep -f matches against the full command line, -i is
         # case-insensitive. returncode 0 means at least one match.
         for p in patterns:
             r = subprocess.run(
